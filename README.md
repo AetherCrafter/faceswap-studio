@@ -19,9 +19,10 @@ A clean, mobile-responsive **Gradio Web UI** and companion **Telegram Bot** for 
   - Quick **Image** and **Video** tabs
   - **Saved Faces** manager (caches embeddings so you never re-process source faces)
   - Basic auth (`FF_UI_USER` / `FF_UI_PASS`)
-- **Telegram Bot (`bot.py`)**
+- **Telegram Bot (`bot.py`, built with `aiogram` 3 + `aiogram_dialog`)**
+  - Multi-window dialog UI (`MainSG`: Home, Source Faces, Save Face wizard, Upload Media, Live Log, Settings)
+  - Uses `ScrollingGroup` / `Select`, `Radio` buttons, `MessageInput`, and reactive getters
   - Reuses the running `app.py` backend via `gradio_client` (no duplicate ONNX models in RAM)
-  - Inline keyboard menu for selecting saved source faces, toggling models/enhancers, starting/stopping batches
   - Send target images or videos one by one to stage them
   - Live-edited numbered progress message (`%` and elapsed seconds)
   - Automatically sends finished swapped images/videos back to chat

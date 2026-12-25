@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """
-FaceSwap Studio — Telegram Bot
+FaceSwap Studio — Telegram Bot (built with aiogram 3 + aiogram_dialog)
 
-Controls the FaceSwap Studio backend (`app.py`) from Telegram with a clean
-mobile-first workflow:
-  1. Select a saved source face (tap inline button)
-  2. Send target images or videos one by one (appends to your staged batch)
-  3. Tap "Start Batch" -> live numbered progress log (`%` and `seconds`)
-  4. Receive finished swapped images/videos directly in chat
-
-Zero extra heavy dependencies: uses `httpx` and `gradio_client`.
-Reads configuration from environment variables or a local `.env` file.
+Architecture follows `aiogram_dialog` patterns:
+  - StatesGroup (`MainSG`) with multi-window `Dialog`
+  - Reactive getters feeding `Format` templates and `Select`/`Radio` widgets
+  - Dedicated `MessageInput` window for one-by-one image/video batch uploads
+  - Guided 2-step wizard to save new reusable source faces
+  - Live numbered progress monitor (`1. Image done 100% (5.2s) ...`) + auto-send outputs
+  - Connects to running `app.py` via `gradio_client` (zero duplicate ONNX models in RAM)
 """
 
+import asyncio
 import json
 import os
 import tempfile
@@ -20,9 +19,19 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
-import httpx
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ContentType, ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import CallbackQuery, FSInputFile, Message
+from aiogram_dialog import Dialog, DialogManager, ShowMode, StartMode, Window, setup_dialogs
+from aiogram_dialog.widgets.input import MessageInput
+from aiogram_dialog.widgets.kbd import Back, Button, Group, Radio, Row, ScrollingGroup, Select, SwitchTo
+from aiogram_dialog.widgets.text import Const, Format, Multi
 from gradio_client import Client, handle_file
 
 APP_DATA_DIR = os.environ.get("FACESWAP_DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
@@ -60,8 +69,17 @@ UI_PASS = os.environ.get("FF_UI_PASS", "").strip()
 ALLOWED_USERS_RAW = os.environ.get("BOT_ALLOWED_USERS", "").strip()
 ALLOWED_USERS = {int(x.strip()) for x in ALLOWED_USERS_RAW.split(",") if x.strip().isdigit()}
 
-TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
-TG_FILE_API = f"https://api.telegram.org/file/bot{BOT_TOKEN}"
+
+# ---------------- States & Session ---------------- #
+
+class MainSG(StatesGroup):
+    home = State()
+    faces = State()
+    save_face_name = State()
+    save_face_photo = State()
+    upload = State()
+    live_log = State()
+    settings = State()
 
 
 @dataclass
@@ -72,14 +90,12 @@ class UserSession:
     swap_all: bool = False
     use_occlusion: bool = True
     staged: List[Dict[str, str]] = field(default_factory=list)  # [{path, kind, name}]
-    awaiting_save_name: Optional[str] = None
+    pending_face_name: Optional[str] = None
     active_job_ids: List[str] = field(default_factory=list)
     sent_job_ids: set = field(default_factory=set)
-    monitor_msg_id: Optional[int] = None
 
 
 _sessions: Dict[int, UserSession] = {}
-_sessions_lock = threading.Lock()
 _client_lock = threading.Lock()
 _gradio_client: Optional[Client] = None
 
@@ -87,27 +103,24 @@ _gradio_client: Optional[Client] = None
 def list_saved_faces() -> List[str]:
     if not os.path.isdir(SAVED_FACES_DIR):
         return []
-    names = []
-    for fn in sorted(os.listdir(SAVED_FACES_DIR)):
-        if fn.lower().endswith(".png"):
-            names.append(os.path.splitext(fn)[0])
-    return names
+    return [
+        os.path.splitext(fn)[0]
+        for fn in sorted(os.listdir(SAVED_FACES_DIR))
+        if fn.lower().endswith(".png")
+    ]
 
 
-def get_session(chat_id: int) -> UserSession:
-    with _sessions_lock:
-        sess = _sessions.get(chat_id)
-        if sess is None:
-            faces = list_saved_faces()
-            sess = UserSession(selected_face=faces[0] if faces else None)
-            _sessions[chat_id] = sess
-        return sess
+def get_session(user_id: int) -> UserSession:
+    sess = _sessions.get(user_id)
+    if sess is None:
+        faces = list_saved_faces()
+        sess = UserSession(selected_face=faces[0] if faces else None)
+        _sessions[user_id] = sess
+    return sess
 
 
 def is_authorized(user_id: int) -> bool:
-    if not ALLOWED_USERS:
-        return True
-    return user_id in ALLOWED_USERS
+    return (not ALLOWED_USERS) or (user_id in ALLOWED_USERS)
 
 
 def get_gradio_client() -> Client:
@@ -125,125 +138,6 @@ def reset_gradio_client() -> None:
         _gradio_client = None
 
 
-# ---------------- Telegram API Helpers ---------------- #
-
-def tg_call(method: str, data: Optional[Dict[str, Any]] = None, timeout: float = 35.0) -> Dict[str, Any]:
-    with httpx.Client(timeout=timeout) as client:
-        r = client.post(f"{TG_API}/{method}", json=data or {})
-        r.raise_for_status()
-        return r.json()
-
-
-def tg_send_message(chat_id: int, text: str, reply_markup: Optional[Dict[str, Any]] = None) -> Optional[int]:
-    payload: Dict[str, Any] = {"chat_id": chat_id, "text": text}
-    if reply_markup is not None:
-        payload["reply_markup"] = reply_markup
-    try:
-        res = tg_call("sendMessage", payload)
-        return res.get("result", {}).get("message_id")
-    except Exception as e:
-        print(f"[tg] sendMessage failed: {e}", flush=True)
-        return None
-
-
-def tg_edit_message(chat_id: int, message_id: int, text: str, reply_markup: Optional[Dict[str, Any]] = None) -> None:
-    payload: Dict[str, Any] = {"chat_id": chat_id, "message_id": message_id, "text": text}
-    if reply_markup is not None:
-        payload["reply_markup"] = reply_markup
-    try:
-        tg_call("editMessageText", payload)
-    except Exception:
-        pass
-
-
-def tg_answer_callback(callback_id: str, text: str = "") -> None:
-    try:
-        tg_call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text})
-    except Exception:
-        pass
-
-
-def tg_send_media(chat_id: int, filepath: str, kind: str, caption: str = "") -> None:
-    if not os.path.exists(filepath):
-        return
-    method = "sendVideo" if kind == "video" else "sendPhoto"
-    field_name = "video" if kind == "video" else "photo"
-    try:
-        with httpx.Client(timeout=180.0) as client, open(filepath, "rb") as f:
-            r = client.post(
-                f"{TG_API}/{method}",
-                data={"chat_id": str(chat_id), "caption": caption[:1000]},
-                files={field_name: (os.path.basename(filepath), f)},
-            )
-            r.raise_for_status()
-    except Exception as e:
-        print(f"[tg] {method} failed for {filepath}: {e}", flush=True)
-        tg_send_message(chat_id, f"Saved on server (upload failed): {filepath}")
-
-
-def tg_download_file(file_id: str, fallback_name: str) -> Tuple[str, str]:
-    info = tg_call("getFile", {"file_id": file_id})
-    remote_path = info["result"]["file_path"]
-    ext = os.path.splitext(remote_path)[1].lower() or os.path.splitext(fallback_name)[1].lower() or ".jpg"
-    safe_base = os.path.splitext(os.path.basename(fallback_name))[0][:40] or uuid.uuid4().hex[:8]
-    local_path = os.path.join(BOT_UPLOAD_DIR, f"{uuid.uuid4().hex[:6]}_{safe_base}{ext}")
-    with httpx.Client(timeout=180.0) as client:
-        with client.stream("GET", f"{TG_FILE_API}/{remote_path}") as r:
-            r.raise_for_status()
-            with open(local_path, "wb") as f:
-                for chunk in r.iter_bytes():
-                    f.write(chunk)
-    return local_path, os.path.basename(local_path)
-
-
-# ---------------- UI Keyboards ---------------- #
-
-def main_menu_keyboard(sess: UserSession) -> Dict[str, Any]:
-    return {
-        "inline_keyboard": [
-            [
-                {"text": f"👤 Source: {sess.selected_face or 'None'}", "callback_data": "menu:faces"},
-                {"text": f"📦 List ({len(sess.staged)})", "callback_data": "menu:staged"},
-            ],
-            [
-                {"text": "🚀 Start Batch", "callback_data": "batch:start"},
-                {"text": "🗑 Clear List", "callback_data": "batch:clear"},
-            ],
-            [
-                {"text": f"🧠 {sess.model_name}", "callback_data": "toggle:model"},
-                {"text": f"✨ {sess.enhancer_name}", "callback_data": "toggle:enhancer"},
-            ],
-            [
-                {"text": "📊 Status", "callback_data": "batch:status"},
-                {"text": "⏹ Stop Current", "callback_data": "batch:stop"},
-            ],
-        ]
-    }
-
-
-def faces_keyboard(sess: UserSession) -> Dict[str, Any]:
-    faces = list_saved_faces()
-    rows: List[List[Dict[str, str]]] = []
-    for i in range(0, len(faces), 2):
-        row = []
-        for name in faces[i : i + 2]:
-            prefix = "✅ " if name == sess.selected_face else ""
-            row.append({"text": f"{prefix}{name}", "callback_data": f"face:{name}"})
-        rows.append(row)
-    rows.append([{"text": "⬅️ Back", "callback_data": "menu:home"}])
-    return {"inline_keyboard": rows}
-
-
-def format_staged_text(sess: UserSession) -> str:
-    if not sess.staged:
-        return "তালিকা খালি। একে একে Target ছবি বা ভিডিও পাঠান।"
-    lines = [f"Source: {sess.selected_face or 'None'} | Staged ({len(sess.staged)}):"]
-    for i, item in enumerate(sess.staged, start=1):
-        kind_lbl = "Video" if item["kind"] == "video" else "Image"
-        lines.append(f"{i}. {kind_lbl} — {item['name']}")
-    return "\n".join(lines)
-
-
 def read_queue_jobs() -> List[Dict[str, Any]]:
     if not os.path.exists(QUEUE_FILE):
         return []
@@ -255,6 +149,16 @@ def read_queue_jobs() -> List[Dict[str, Any]]:
         return []
 
 
+def format_staged_text(sess: UserSession) -> str:
+    if not sess.staged:
+        return "কোনো ফাইল যোগ করা হয়নি।\nএকে একে ছবি বা ভিডিও পাঠান।"
+    lines = []
+    for i, item in enumerate(sess.staged, start=1):
+        kind_lbl = "Video" if item["kind"] == "video" else "Image"
+        lines.append(f"{i}. {kind_lbl} — {item['name']}")
+    return "\n".join(lines)
+
+
 def format_job_log(job_ids: Optional[List[str]] = None) -> str:
     all_jobs = read_queue_jobs()
     if job_ids:
@@ -263,7 +167,7 @@ def format_job_log(job_ids: Optional[List[str]] = None) -> str:
     else:
         jobs = all_jobs[-15:]
     if not jobs:
-        return "এখনো কোনো জব নেই।"
+        return "এখনো কোনো জব শুরু হয়নি।"
     now = time.time()
     lines = []
     for idx, j in enumerate(jobs, start=1):
@@ -286,23 +190,77 @@ def format_job_log(job_ids: Optional[List[str]] = None) -> str:
     return "\n".join(lines)
 
 
-# ---------------- Background Job Monitor ---------------- #
+# ---------------- Getters ---------------- #
 
-def _monitor_batch(chat_id: int, job_ids: List[str]) -> None:
-    sess = get_session(chat_id)
-    msg_id = tg_send_message(chat_id, "⏳ Batch শুরু হয়েছে...\n\n" + format_job_log(job_ids))
-    sess.monitor_msg_id = msg_id
+async def home_getter(dialog_manager: DialogManager, **kwargs) -> Dict[str, Any]:
+    sess = get_session(dialog_manager.event.from_user.id)
+    return {
+        "source": sess.selected_face or "None",
+        "model": sess.model_name,
+        "enhancer": sess.enhancer_name,
+        "staged_count": len(sess.staged),
+        "has_staged": len(sess.staged) > 0,
+    }
+
+
+async def faces_getter(dialog_manager: DialogManager, **kwargs) -> Dict[str, Any]:
+    sess = get_session(dialog_manager.event.from_user.id)
+    faces = list_saved_faces()
+    items = [(f"{'✅ ' if n == sess.selected_face else ''}{n}", n) for n in faces]
+    return {
+        "faces": items,
+        "has_faces": len(items) > 0,
+        "selected": sess.selected_face or "None",
+    }
+
+
+async def upload_getter(dialog_manager: DialogManager, **kwargs) -> Dict[str, Any]:
+    sess = get_session(dialog_manager.event.from_user.id)
+    return {
+        "source": sess.selected_face or "None",
+        "staged_count": len(sess.staged),
+        "staged_text": format_staged_text(sess),
+        "has_staged": len(sess.staged) > 0,
+    }
+
+
+async def live_log_getter(dialog_manager: DialogManager, **kwargs) -> Dict[str, Any]:
+    sess = get_session(dialog_manager.event.from_user.id)
+    return {"log_text": format_job_log(sess.active_job_ids or None)}
+
+
+async def settings_getter(dialog_manager: DialogManager, **kwargs) -> Dict[str, Any]:
+    sess = get_session(dialog_manager.event.from_user.id)
+    return {
+        "models": [(m, m) for m in SWAPPER_CHOICES],
+        "enhancers": [(e, e) for e in ENHANCER_CHOICES],
+        "swap_all_lbl": "ON ✅" if sess.swap_all else "OFF",
+        "occ_lbl": "ON ✅" if sess.use_occlusion else "OFF",
+    }
+
+
+# ---------------- Background Monitor ---------------- #
+
+async def _monitor_batch(bot: Bot, chat_id: int, user_id: int, job_ids: List[str]) -> None:
+    sess = get_session(user_id)
+    status_msg = await bot.send_message(
+        chat_id,
+        f"⏳ <b>Batch শুরু হয়েছে</b>\n\n<pre>{format_job_log(job_ids)}</pre>",
+    )
     id_set = set(job_ids)
     last_text = ""
 
     while True:
-        time.sleep(2.0)
+        await asyncio.sleep(2.0)
         jobs = [j for j in read_queue_jobs() if j.get("id") in id_set]
         if not jobs:
             continue
-        text = "📊 Batch Live Progress\n\n" + format_job_log(job_ids)
-        if msg_id and text != last_text:
-            tg_edit_message(chat_id, msg_id, text)
+        text = f"📊 <b>Batch Live Progress</b>\n\n<pre>{format_job_log(job_ids)}</pre>"
+        if text != last_text:
+            try:
+                await status_msg.edit_text(text)
+            except Exception:
+                pass
             last_text = text
 
         for j in jobs:
@@ -312,240 +270,346 @@ def _monitor_batch(chat_id: int, job_ids: List[str]) -> None:
                 out_path = j.get("output_path", "")
                 if out_path and os.path.exists(out_path):
                     cap = f"✅ {j.get('filename')} ({j.get('elapsed', '')})"
-                    tg_send_media(chat_id, out_path, j.get("kind", "image"), caption=cap)
+                    try:
+                        if j.get("kind") == "video":
+                            await bot.send_video(chat_id, FSInputFile(out_path), caption=cap)
+                        else:
+                            await bot.send_photo(chat_id, FSInputFile(out_path), caption=cap)
+                    except Exception:
+                        await bot.send_message(chat_id, f"Saved on server: <code>{out_path}</code>")
 
         if all(j.get("status") in ("done", "failed", "cancelled") for j in jobs):
-            if msg_id:
-                tg_edit_message(chat_id, msg_id, "✅ Batch সম্পন্ন!\n\n" + format_job_log(job_ids))
+            try:
+                await status_msg.edit_text(
+                    f"✅ <b>Batch সম্পন্ন!</b>\n\n<pre>{format_job_log(job_ids)}</pre>"
+                )
+            except Exception:
+                pass
             break
 
 
-def start_batch_for_chat(chat_id: int) -> None:
-    sess = get_session(chat_id)
+# ---------------- Handlers ---------------- #
+
+async def on_face_selected(callback: CallbackQuery, widget: Select, manager: DialogManager, item_id: str) -> None:
+    sess = get_session(callback.from_user.id)
+    sess.selected_face = item_id
+    await callback.answer(f"Selected: {item_id}")
+    await manager.switch_to(MainSG.home)
+
+
+async def on_save_face_name(message: Message, widget: MessageInput, manager: DialogManager) -> None:
+    name = (message.text or "").strip()
+    if not name:
+        await message.answer("দয়া করে একটি নাম লিখুন (যেমন: <code>rahim</code>)।")
+        return
+    sess = get_session(message.from_user.id)
+    sess.pending_face_name = name
+    manager.show_mode = ShowMode.SEND
+    await manager.switch_to(MainSG.save_face_photo)
+
+
+async def on_save_face_photo(message: Message, widget: MessageInput, manager: DialogManager) -> None:
+    if not message.photo:
+        await message.answer("একটি পরিষ্কার মুখের ছবি পাঠান।")
+        return
+    sess = get_session(message.from_user.id)
+    name = sess.pending_face_name or f"face_{uuid.uuid4().hex[:4]}"
+    local_path = os.path.join(BOT_UPLOAD_DIR, f"save_{uuid.uuid4().hex[:6]}.jpg")
+    await message.bot.download(message.photo[-1], destination=local_path)
+    try:
+        res = await asyncio.to_thread(
+            lambda: get_gradio_client().predict(name=name, img=handle_file(local_path), api_name="/_save_and_sync")
+        )
+        msg = res[-1] if isinstance(res, (list, tuple)) else "Saved!"
+        sess.selected_face = name
+        sess.pending_face_name = None
+        await message.answer(f"✅ {msg}")
+    except Exception as e:
+        reset_gradio_client()
+        await message.answer(f"❌ Save failed: {e}")
+    manager.show_mode = ShowMode.SEND
+    await manager.switch_to(MainSG.faces)
+
+
+async def on_upload_media(message: Message, widget: MessageInput, manager: DialogManager) -> None:
+    sess = get_session(message.from_user.id)
+    bot = message.bot
+
+    if message.photo:
+        kind = "image"
+        orig = f"photo_{len(sess.staged) + 1}.jpg"
+        file_obj = message.photo[-1]
+    elif message.video:
+        kind = "video"
+        orig = message.video.file_name or f"video_{len(sess.staged) + 1}.mp4"
+        file_obj = message.video
+    elif message.document:
+        mime = message.document.mime_type or ""
+        if mime.startswith("image/"):
+            kind = "image"
+        elif mime.startswith("video/"):
+            kind = "video"
+        else:
+            await message.answer("শুধু ছবি বা ভিডিও ফাইল পাঠান।")
+            return
+        orig = message.document.file_name or f"file_{len(sess.staged) + 1}"
+        file_obj = message.document
+    else:
+        await message.answer("শুধু ছবি বা ভিডিও ফাইল পাঠান।")
+        return
+
+    ext = os.path.splitext(orig)[1].lower() or (".mp4" if kind == "video" else ".jpg")
+    safe_base = os.path.splitext(os.path.basename(orig))[0][:32] or "media"
+    local_path = os.path.join(BOT_UPLOAD_DIR, f"{uuid.uuid4().hex[:6]}_{safe_base}{ext}")
+    await bot.download(file_obj, destination=local_path)
+    sess.staged.append({"path": local_path, "kind": kind, "name": os.path.basename(local_path)})
+    manager.show_mode = ShowMode.EDIT
+    await manager.switch_to(MainSG.upload)
+
+
+async def on_clear_staged(callback: CallbackQuery, button: Button, manager: DialogManager) -> None:
+    sess = get_session(callback.from_user.id)
+    sess.staged.clear()
+    await callback.answer("তালিকা খালি করা হয়েছে")
+
+
+async def on_start_batch(callback: CallbackQuery, button: Button, manager: DialogManager) -> None:
+    user_id = callback.from_user.id
+    chat_id = callback.message.chat.id
+    sess = get_session(user_id)
+
     if not sess.selected_face:
-        tg_send_message(chat_id, "আগে একটি Saved Source ফেস সিলেক্ট করুন।", faces_keyboard(sess))
+        await callback.answer("আগে Source ফেস সিলেক্ট করুন", show_alert=True)
+        await manager.switch_to(MainSG.faces)
         return
     if not sess.staged:
-        tg_send_message(chat_id, "আগে অন্তত ১টি Target ছবি বা ভিডিও পাঠান।", main_menu_keyboard(sess))
+        await callback.answer("আগে অন্তত ১টি ছবি/ভিডিও পাঠান", show_alert=True)
+        await manager.switch_to(MainSG.upload)
         return
 
     before_ids = {j.get("id") for j in read_queue_jobs()}
-    target_handles = [handle_file(item["path"]) for item in sess.staged]
+    handles = [handle_file(item["path"]) for item in sess.staged]
 
     try:
-        client = get_gradio_client()
-        # Select face in backend session if supported, otherwise backend uses default saved face
-        res = client.predict(
-            upload_source_rgb=None,
-            target_files=target_handles,
-            model_name=sess.model_name,
-            enhancer_name=sess.enhancer_name,
-            swap_all=sess.swap_all,
-            score_thresh=0.45,
-            mask_blur=0.3,
-            enhancer_blend=0.65,
-            use_occlusion=sess.use_occlusion,
-            api_name="/add_batch_to_queue",
+        await callback.answer("Starting batch...")
+        await asyncio.to_thread(
+            lambda: get_gradio_client().predict(
+                upload_source_rgb=None,
+                target_files=handles,
+                model_name=sess.model_name,
+                enhancer_name=sess.enhancer_name,
+                swap_all=sess.swap_all,
+                score_thresh=0.45,
+                mask_blur=0.3,
+                enhancer_blend=0.65,
+                use_occlusion=sess.use_occlusion,
+                api_name="/add_batch_to_queue",
+            )
         )
-        msg = res[2] if isinstance(res, (list, tuple)) and len(res) > 2 else "Queued"
     except Exception as e:
         reset_gradio_client()
-        tg_send_message(chat_id, f"❌ Start করতে সমস্যা হয়েছে: {e}")
+        await callback.message.answer(f"❌ Start failed: {e}")
         return
 
     after_jobs = read_queue_jobs()
     new_ids = [j["id"] for j in after_jobs if j.get("id") not in before_ids]
     sess.staged.clear()
     sess.active_job_ids = new_ids
-    tg_send_message(chat_id, str(msg), main_menu_keyboard(sess))
     if new_ids:
-        threading.Thread(target=_monitor_batch, args=(chat_id, new_ids), daemon=True).start()
+        asyncio.create_task(_monitor_batch(callback.bot, chat_id, user_id, new_ids))
+    await manager.switch_to(MainSG.live_log)
 
 
-def stop_current_backend_job(chat_id: int) -> None:
+async def on_stop_current(callback: CallbackQuery, button: Button, manager: DialogManager) -> None:
     try:
-        get_gradio_client().predict(api_name="/stop_current_job")
-        tg_send_message(chat_id, "⏹ বর্তমান জব থামানোর সিগন্যাল পাঠানো হয়েছে।")
+        await asyncio.to_thread(lambda: get_gradio_client().predict(api_name="/stop_current_job"))
+        await callback.answer("Stop signal sent")
     except Exception as e:
         reset_gradio_client()
-        tg_send_message(chat_id, f"Stop failed: {e}")
+        await callback.answer(f"Stop error: {e}", show_alert=True)
 
 
-# ---------------- Update Handlers ---------------- #
+async def on_refresh_log(callback: CallbackQuery, button: Button, manager: DialogManager) -> None:
+    await callback.answer("Refreshed")
 
-def handle_message(msg: Dict[str, Any]) -> None:
-    chat_id = msg["chat"]["id"]
-    user_id = msg.get("from", {}).get("id", chat_id)
-    if not is_authorized(user_id):
-        tg_send_message(chat_id, "⛔ Unauthorized user.")
+
+async def on_model_changed(callback: CallbackQuery, widget: Radio, manager: DialogManager, item_id: str) -> None:
+    get_session(callback.from_user.id).model_name = item_id
+    await callback.answer(f"Model: {item_id}")
+
+
+async def on_enhancer_changed(callback: CallbackQuery, widget: Radio, manager: DialogManager, item_id: str) -> None:
+    get_session(callback.from_user.id).enhancer_name = item_id
+    await callback.answer(f"Enhancer: {item_id}")
+
+
+async def on_toggle_swap_all(callback: CallbackQuery, button: Button, manager: DialogManager) -> None:
+    sess = get_session(callback.from_user.id)
+    sess.swap_all = not sess.swap_all
+    await callback.answer(f"Swap All: {'ON' if sess.swap_all else 'OFF'}")
+
+
+async def on_toggle_occlusion(callback: CallbackQuery, button: Button, manager: DialogManager) -> None:
+    sess = get_session(callback.from_user.id)
+    sess.use_occlusion = not sess.use_occlusion
+    await callback.answer(f"Occlusion: {'ON' if sess.use_occlusion else 'OFF'}")
+
+
+# ---------------- Dialog Definition ---------------- #
+
+main_dialog = Dialog(
+    Window(
+        Multi(
+            Const("🎭 <b>FaceSwap Studio</b>\n"),
+            Format("👤 <b>Source:</b> <code>{source}</code>"),
+            Format("📦 <b>Staged:</b> {staged_count} file(s)"),
+            Format("🧠 <b>Model:</b> <code>{model}</code> + <code>{enhancer}</code>"),
+        ),
+        Row(
+            SwitchTo(Const("👤 Source Face"), id="go_faces", state=MainSG.faces),
+            SwitchTo(Const("📤 Upload Media"), id="go_upload", state=MainSG.upload),
+        ),
+        Row(
+            Button(Const("🚀 Start Batch"), id="start_home", on_click=on_start_batch, when="has_staged"),
+            SwitchTo(Const("📊 Live Log"), id="go_log", state=MainSG.live_log),
+        ),
+        SwitchTo(Const("⚙️ Settings"), id="go_settings", state=MainSG.settings),
+        getter=home_getter,
+        state=MainSG.home,
+    ),
+    Window(
+        Multi(
+            Const("👤 <b>Saved Source ফেস সিলেক্ট করুন</b>\n"),
+            Format("বর্তমান: <code>{selected}</code>"),
+        ),
+        ScrollingGroup(
+            Select(
+                Format("{item[0]}"),
+                id="face_sel",
+                item_id_getter=lambda x: x[1],
+                items="faces",
+                on_click=on_face_selected,
+            ),
+            id="faces_scroll",
+            width=2,
+            height=4,
+            when="has_faces",
+        ),
+        Const("কোনো Saved Face নেই। নিচে থেকে নতুন যোগ করুন।", when=lambda d, w, m: not d["has_faces"]),
+        SwitchTo(Const("➕ Save New Face"), id="go_save_face", state=MainSG.save_face_name),
+        SwitchTo(Const("⬅️ Back"), id="faces_back", state=MainSG.home),
+        getter=faces_getter,
+        state=MainSG.faces,
+    ),
+    Window(
+        Const("📝 নতুন Source ফেসের <b>নাম</b> লিখুন (যেমন: <code>rahim</code>):"),
+        MessageInput(on_save_face_name, content_types=[ContentType.TEXT]),
+        SwitchTo(Const("⬅️ Cancel"), id="save_name_cancel", state=MainSG.faces),
+        state=MainSG.save_face_name,
+    ),
+    Window(
+        Const("📸 এখন ওই ব্যক্তির একটি পরিষ্কার <b>ছবি</b> পাঠান:"),
+        MessageInput(on_save_face_photo, content_types=[ContentType.PHOTO]),
+        SwitchTo(Const("⬅️ Cancel"), id="save_photo_cancel", state=MainSG.faces),
+        state=MainSG.save_face_photo,
+    ),
+    Window(
+        Multi(
+            Const("📤 <b>Target ছবি বা ভিডিও পাঠান (একে একে)</b>"),
+            Format("👤 Source: <code>{source}</code> | মোট: <b>{staged_count}</b>টি\n"),
+            Format("<pre>{staged_text}</pre>"),
+        ),
+        MessageInput(on_upload_media, content_types=[ContentType.PHOTO, ContentType.VIDEO, ContentType.DOCUMENT]),
+        Row(
+            Button(Const("🚀 Start Batch"), id="start_upload", on_click=on_start_batch, when="has_staged"),
+            Button(Const("🗑 Clear List"), id="clear_upload", on_click=on_clear_staged, when="has_staged"),
+        ),
+        SwitchTo(Const("⬅️ Back"), id="upload_back", state=MainSG.home),
+        getter=upload_getter,
+        state=MainSG.upload,
+    ),
+    Window(
+        Multi(
+            Const("📊 <b>Live Processing Log</b>\n"),
+            Format("<pre>{log_text}</pre>"),
+        ),
+        Row(
+            Button(Const("🔄 Refresh"), id="refresh_log", on_click=on_refresh_log),
+            Button(Const("⏹ Stop Current"), id="stop_log", on_click=on_stop_current),
+        ),
+        SwitchTo(Const("⬅️ Home"), id="log_home", state=MainSG.home),
+        getter=live_log_getter,
+        state=MainSG.live_log,
+    ),
+    Window(
+        Const("⚙️ <b>Settings</b>\n\nমডেল ও এনহ্যান্সার বেছে নিন:"),
+        Group(
+            Radio(
+                Format("🔘 {item[0]}"),
+                Format("⚪ {item[0]}"),
+                id="radio_model",
+                item_id_getter=lambda x: x[1],
+                items="models",
+                on_click=on_model_changed,
+            ),
+            width=1,
+        ),
+        Group(
+            Radio(
+                Format("✨ {item[0]}"),
+                Format("▫️ {item[0]}"),
+                id="radio_enhancer",
+                item_id_getter=lambda x: x[1],
+                items="enhancers",
+                on_click=on_enhancer_changed,
+            ),
+            width=1,
+        ),
+        Row(
+            Button(Format("Swap All: {swap_all_lbl}"), id="tog_all", on_click=on_toggle_swap_all),
+            Button(Format("XSeg Mask: {occ_lbl}"), id="tog_occ", on_click=on_toggle_occlusion),
+        ),
+        SwitchTo(Const("⬅️ Back"), id="settings_back", state=MainSG.home),
+        getter=settings_getter,
+        state=MainSG.settings,
+    ),
+)
+
+
+# ---------------- Entrypoint ---------------- #
+
+router = Router()
+
+
+@router.message(CommandStart())
+@router.message(Command("menu"))
+async def cmd_start(message: Message, dialog_manager: DialogManager) -> None:
+    if not is_authorized(message.from_user.id):
+        await message.answer("⛔ Unauthorized user.")
         return
+    await dialog_manager.start(MainSG.home, mode=StartMode.RESET_STACK)
 
-    sess = get_session(chat_id)
-    text = (msg.get("text") or "").strip()
 
-    # Commands
-    if text in ("/start", "/menu", "/help"):
-        welcome = (
-            "🎭 FaceSwap Studio Bot\n\n"
-            "1. Saved Source ফেস সিলেক্ট করুন\n"
-            "2. একে একে Target ছবি বা ভিডিও পাঠান\n"
-            "3. 🚀 Start Batch চাপুন\n\n"
-            "কমান্ড:\n"
-            "/faces — Saved faces তালিকা\n"
-            "/save <name> — (ছবি রিপ্লাই দিয়ে) নতুন Source ফেস সেভ করুন\n"
-            "/status — Live progress দেখুন\n"
-            "/clear — Staged তালিকা খালি করুন\n"
-            "/stop — বর্তমান জব থামান"
-        )
-        tg_send_message(chat_id, welcome, main_menu_keyboard(sess))
+@router.message(Command("status"))
+async def cmd_status(message: Message, dialog_manager: DialogManager) -> None:
+    if not is_authorized(message.from_user.id):
         return
-
-    if text == "/faces":
-        tg_send_message(chat_id, "Saved Source ফেস সিলেক্ট করুন:", faces_keyboard(sess))
-        return
-
-    if text == "/status":
-        tg_send_message(chat_id, "📊 Status\n\n" + format_job_log(sess.active_job_ids or None), main_menu_keyboard(sess))
-        return
-
-    if text == "/clear":
-        sess.staged.clear()
-        tg_send_message(chat_id, "🗑 Staged তালিকা খালি করা হয়েছে।", main_menu_keyboard(sess))
-        return
-
-    if text == "/stop":
-        stop_current_backend_job(chat_id)
-        return
-
-    if text.startswith("/save"):
-        parts = text.split(maxsplit=1)
-        if len(parts) < 2:
-            tg_send_message(chat_id, "ব্যবহার: ছবির রিপ্লাইতে লিখুন `/save myface`")
-            return
-        name = parts[1].strip()
-        replied = msg.get("reply_to_message") or {}
-        if not replied.get("photo"):
-            tg_send_message(chat_id, "একটি ছবির রিপ্লাই দিয়ে `/save <name>` পাঠান।")
-            return
-        file_id = replied["photo"][-1]["file_id"]
-        path, _ = tg_download_file(file_id, f"{name}.jpg")
-        try:
-            res = get_gradio_client().predict(name=name, img=handle_file(path), api_name="/_save_and_sync")
-            status_msg = res[-1] if isinstance(res, (list, tuple)) else "Saved!"
-            sess.selected_face = name
-            tg_send_message(chat_id, f"✅ {status_msg}", main_menu_keyboard(sess))
-        except Exception as e:
-            reset_gradio_client()
-            tg_send_message(chat_id, f"❌ Save failed: {e}")
-        return
-
-    # Media upload -> append one by one to staged batch
-    if msg.get("photo"):
-        file_id = msg["photo"][-1]["file_id"]
-        path, local_name = tg_download_file(file_id, f"photo_{len(sess.staged)+1}.jpg")
-        sess.staged.append({"path": path, "kind": "image", "name": local_name})
-        tg_send_message(chat_id, f"➕ Image যোগ হয়েছে!\n\n{format_staged_text(sess)}", main_menu_keyboard(sess))
-        return
-
-    if msg.get("video"):
-        v = msg["video"]
-        path, local_name = tg_download_file(v["file_id"], v.get("file_name") or f"video_{len(sess.staged)+1}.mp4")
-        sess.staged.append({"path": path, "kind": "video", "name": local_name})
-        tg_send_message(chat_id, f"➕ Video যোগ হয়েছে!\n\n{format_staged_text(sess)}", main_menu_keyboard(sess))
-        return
-
-    if msg.get("document"):
-        doc = msg["document"]
-        mime = doc.get("mime_type", "")
-        fname = doc.get("file_name") or f"file_{len(sess.staged)+1}"
-        if mime.startswith("image/"):
-            kind = "image"
-        elif mime.startswith("video/"):
-            kind = "video"
-        else:
-            tg_send_message(chat_id, "শুধু ছবি বা ভিডিও ফাইল পাঠান।")
-            return
-        path, local_name = tg_download_file(doc["file_id"], fname)
-        sess.staged.append({"path": path, "kind": kind, "name": local_name})
-        tg_send_message(chat_id, f"➕ {kind.title()} যোগ হয়েছে!\n\n{format_staged_text(sess)}", main_menu_keyboard(sess))
-        return
-
-    tg_send_message(chat_id, "ছবি/ভিডিও পাঠান অথবা নিচের মেনু ব্যবহার করুন।", main_menu_keyboard(sess))
+    await dialog_manager.start(MainSG.live_log, mode=StartMode.RESET_STACK)
 
 
-def handle_callback(cb: Dict[str, Any]) -> None:
-    cb_id = cb["id"]
-    msg = cb.get("message") or {}
-    chat_id = msg.get("chat", {}).get("id")
-    user_id = cb.get("from", {}).get("id", chat_id)
-    data = cb.get("data", "")
-
-    if not chat_id or not is_authorized(user_id):
-        tg_answer_callback(cb_id, "Unauthorized")
-        return
-
-    sess = get_session(chat_id)
-
-    if data == "menu:home":
-        tg_answer_callback(cb_id)
-        tg_edit_message(chat_id, msg["message_id"], format_staged_text(sess), main_menu_keyboard(sess))
-    elif data == "menu:faces":
-        tg_answer_callback(cb_id)
-        tg_edit_message(chat_id, msg["message_id"], "Saved Source ফেস সিলেক্ট করুন:", faces_keyboard(sess))
-    elif data == "menu:staged":
-        tg_answer_callback(cb_id)
-        tg_edit_message(chat_id, msg["message_id"], format_staged_text(sess), main_menu_keyboard(sess))
-    elif data.startswith("face:"):
-        chosen = data.split(":", 1)[1]
-        sess.selected_face = chosen
-        tg_answer_callback(cb_id, f"Selected: {chosen}")
-        tg_edit_message(chat_id, msg["message_id"], f"✅ Source: {chosen}\n\n{format_staged_text(sess)}", main_menu_keyboard(sess))
-    elif data == "toggle:model":
-        idx = (SWAPPER_CHOICES.index(sess.model_name) + 1) % len(SWAPPER_CHOICES)
-        sess.model_name = SWAPPER_CHOICES[idx]
-        tg_answer_callback(cb_id, sess.model_name)
-        tg_edit_message(chat_id, msg["message_id"], format_staged_text(sess), main_menu_keyboard(sess))
-    elif data == "toggle:enhancer":
-        idx = (ENHANCER_CHOICES.index(sess.enhancer_name) + 1) % len(ENHANCER_CHOICES)
-        sess.enhancer_name = ENHANCER_CHOICES[idx]
-        tg_answer_callback(cb_id, sess.enhancer_name)
-        tg_edit_message(chat_id, msg["message_id"], format_staged_text(sess), main_menu_keyboard(sess))
-    elif data == "batch:clear":
-        sess.staged.clear()
-        tg_answer_callback(cb_id, "Cleared")
-        tg_edit_message(chat_id, msg["message_id"], "🗑 তালিকা খালি করা হয়েছে।", main_menu_keyboard(sess))
-    elif data == "batch:start":
-        tg_answer_callback(cb_id, "Starting...")
-        threading.Thread(target=start_batch_for_chat, args=(chat_id,), daemon=True).start()
-    elif data == "batch:status":
-        tg_answer_callback(cb_id)
-        tg_send_message(chat_id, "📊 Status\n\n" + format_job_log(sess.active_job_ids or None), main_menu_keyboard(sess))
-    elif data == "batch:stop":
-        tg_answer_callback(cb_id, "Stopping...")
-        stop_current_backend_job(chat_id)
-
-
-def run_polling() -> None:
+async def main() -> None:
     if not BOT_TOKEN:
         raise SystemExit("ERROR: Set TELEGRAM_BOT_TOKEN in .env or environment before running bot.py")
-    print(f"[bot] Started polling | backend={API_URL} | allowed_users={ALLOWED_USERS or 'ALL'}", flush=True)
-    offset = 0
-    while True:
-        try:
-            res = tg_call("getUpdates", {"offset": offset, "timeout": 25}, timeout=35.0)
-            for upd in res.get("result", []):
-                offset = upd["update_id"] + 1
-                if "message" in upd:
-                    handle_message(upd["message"])
-                elif "callback_query" in upd:
-                    handle_callback(upd["callback_query"])
-        except KeyboardInterrupt:
-            print("[bot] Stopped.", flush=True)
-            break
-        except Exception as e:
-            print(f"[bot] Polling error: {e}", flush=True)
-            time.sleep(3.0)
+
+    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.include_router(router)
+    dp.include_router(main_dialog)
+    setup_dialogs(dp)
+
+    print(f"[bot] aiogram_dialog polling started | backend={API_URL} | allowed={ALLOWED_USERS or 'ALL'}", flush=True)
+    await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
-    run_polling()
+    asyncio.run(main())
