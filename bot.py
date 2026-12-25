@@ -27,7 +27,16 @@ from aiogram.enums import ContentType, ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import BotCommand, CallbackQuery, FSInputFile, Message, ReplyKeyboardRemove
+from aiogram.types import (
+    BotCommand,
+    BotCommandScopeAllPrivateChats,
+    BotCommandScopeChat,
+    BotCommandScopeDefault,
+    CallbackQuery,
+    FSInputFile,
+    Message,
+    ReplyKeyboardRemove,
+)
 from aiogram_dialog import Dialog, DialogManager, ShowMode, StartMode, Window, setup_dialogs
 from aiogram_dialog.widgets.input import MessageInput
 from aiogram_dialog.widgets.kbd import Back, Button, Group, Radio, Row, ScrollingGroup, Select, SwitchTo
@@ -331,17 +340,14 @@ async def on_save_face_photo(message: Message, widget: MessageInput, manager: Di
     await manager.switch_to(MainSG.faces)
 
 
-async def on_upload_media(message: Message, widget: MessageInput, manager: DialogManager) -> None:
-    sess = get_session(message.from_user.id)
-    bot = message.bot
-
+async def _extract_and_download_media(message: Message, index: int = 1) -> Optional[Dict[str, str]]:
     if message.photo:
         kind = "image"
-        orig = f"photo_{len(sess.staged) + 1}.jpg"
+        orig = f"photo_{index}.jpg"
         file_obj = message.photo[-1]
     elif message.video:
         kind = "video"
-        orig = message.video.file_name or f"video_{len(sess.staged) + 1}.mp4"
+        orig = message.video.file_name or f"video_{index}.mp4"
         file_obj = message.video
     elif message.document:
         mime = message.document.mime_type or ""
@@ -350,19 +356,74 @@ async def on_upload_media(message: Message, widget: MessageInput, manager: Dialo
         elif mime.startswith("video/"):
             kind = "video"
         else:
-            await message.answer("শুধু ছবি বা ভিডিও ফাইল পাঠান।")
-            return
-        orig = message.document.file_name or f"file_{len(sess.staged) + 1}"
+            return None
+        orig = message.document.file_name or f"file_{index}"
         file_obj = message.document
     else:
-        await message.answer("শুধু ছবি বা ভিডিও ফাইল পাঠান।")
-        return
+        return None
 
     ext = os.path.splitext(orig)[1].lower() or (".mp4" if kind == "video" else ".jpg")
     safe_base = os.path.splitext(os.path.basename(orig))[0][:32] or "media"
     local_path = os.path.join(BOT_UPLOAD_DIR, f"{uuid.uuid4().hex[:6]}_{safe_base}{ext}")
-    await bot.download(file_obj, destination=local_path)
-    sess.staged.append({"path": local_path, "kind": kind, "name": os.path.basename(local_path)})
+    await message.bot.download(file_obj, destination=local_path)
+    return {"path": local_path, "kind": kind, "name": os.path.basename(local_path)}
+
+
+async def _submit_and_monitor(bot: Bot, chat_id: int, user_id: int, items: List[Dict[str, str]]) -> List[str]:
+    sess = get_session(user_id)
+    before_ids = {j.get("id") for j in read_queue_jobs()}
+    handles = [handle_file(item["path"]) for item in items]
+
+    await asyncio.to_thread(
+        lambda: get_gradio_client().predict(
+            upload_source_rgb=None,
+            target_files=handles,
+            model_name=sess.model_name,
+            enhancer_name=sess.enhancer_name,
+            swap_all=sess.swap_all,
+            score_thresh=0.45,
+            mask_blur=0.3,
+            enhancer_blend=0.65,
+            use_occlusion=sess.use_occlusion,
+            api_name="/add_batch_to_queue",
+        )
+    )
+    after_jobs = read_queue_jobs()
+    new_ids = [j["id"] for j in after_jobs if j.get("id") not in before_ids]
+    sess.active_job_ids = new_ids
+    if new_ids:
+        asyncio.create_task(_monitor_batch(bot, chat_id, user_id, new_ids))
+    return new_ids
+
+
+async def on_instant_media(message: Message, widget: MessageInput, manager: DialogManager) -> None:
+    """Auto-detect image/video and start face swap immediately without extra clicks."""
+    sess = get_session(message.from_user.id)
+    if not sess.selected_face:
+        await message.answer("আগে একটি Source ফেস সিলেক্ট করুন।")
+        await manager.switch_to(MainSG.faces)
+        return
+
+    item = await _extract_and_download_media(message, index=1)
+    if not item:
+        await message.answer("শুধু ছবি বা ভিডিও পাঠান।")
+        return
+
+    try:
+        await _submit_and_monitor(message.bot, message.chat.id, message.from_user.id, [item])
+    except Exception as e:
+        reset_gradio_client()
+        await message.answer(f"❌ Start failed: {e}")
+
+
+async def on_upload_media(message: Message, widget: MessageInput, manager: DialogManager) -> None:
+    """In Batch Queue mode, append images/videos one by one to the staged list."""
+    sess = get_session(message.from_user.id)
+    item = await _extract_and_download_media(message, index=len(sess.staged) + 1)
+    if not item:
+        await message.answer("শুধু ছবি বা ভিডিও ফাইল পাঠান।")
+        return
+    sess.staged.append(item)
     manager.show_mode = ShowMode.EDIT
     await manager.switch_to(MainSG.upload)
 
@@ -387,36 +448,16 @@ async def on_start_batch(callback: CallbackQuery, button: Button, manager: Dialo
         await manager.switch_to(MainSG.upload)
         return
 
-    before_ids = {j.get("id") for j in read_queue_jobs()}
-    handles = [handle_file(item["path"]) for item in sess.staged]
-
+    items = list(sess.staged)
     try:
         await callback.answer("Starting batch...")
-        await asyncio.to_thread(
-            lambda: get_gradio_client().predict(
-                upload_source_rgb=None,
-                target_files=handles,
-                model_name=sess.model_name,
-                enhancer_name=sess.enhancer_name,
-                swap_all=sess.swap_all,
-                score_thresh=0.45,
-                mask_blur=0.3,
-                enhancer_blend=0.65,
-                use_occlusion=sess.use_occlusion,
-                api_name="/add_batch_to_queue",
-            )
-        )
+        await _submit_and_monitor(callback.bot, chat_id, user_id, items)
     except Exception as e:
         reset_gradio_client()
         await callback.message.answer(f"❌ Start failed: {e}")
         return
 
-    after_jobs = read_queue_jobs()
-    new_ids = [j["id"] for j in after_jobs if j.get("id") not in before_ids]
     sess.staged.clear()
-    sess.active_job_ids = new_ids
-    if new_ids:
-        asyncio.create_task(_monitor_batch(callback.bot, chat_id, user_id, new_ids))
     await manager.switch_to(MainSG.live_log)
 
 
@@ -467,14 +508,14 @@ main_dialog = Dialog(
         ),
         Row(
             SwitchTo(Const("👤 Source Face"), id="go_faces", state=MainSG.faces),
-            SwitchTo(Const("📤 Upload Media"), id="go_upload", state=MainSG.upload),
+            SwitchTo(Const("📦 Batch Queue"), id="go_upload", state=MainSG.upload),
         ),
         Row(
             Button(Const("🚀 Start Batch"), id="start_home", on_click=on_start_batch, when="has_staged"),
             SwitchTo(Const("📊 Live Log"), id="go_log", state=MainSG.live_log),
         ),
         SwitchTo(Const("⚙️ Settings"), id="go_settings", state=MainSG.settings),
-        MessageInput(on_upload_media, content_types=[ContentType.PHOTO, ContentType.VIDEO, ContentType.DOCUMENT]),
+        MessageInput(on_instant_media, content_types=[ContentType.PHOTO, ContentType.VIDEO, ContentType.DOCUMENT]),
         getter=home_getter,
         state=MainSG.home,
     ),
@@ -625,21 +666,63 @@ async def cmd_status(message: Message, dialog_manager: DialogManager) -> None:
     await dialog_manager.start(MainSG.live_log, mode=StartMode.RESET_STACK)
 
 
+async def _reset_bot_commands(bot: Bot) -> None:
+    cmds = [
+        BotCommand(command="start", description="Open FaceSwap Studio"),
+        BotCommand(command="faces", description="Select or save source face"),
+        BotCommand(command="batch", description="Open Batch Queue mode"),
+        BotCommand(command="status", description="Live batch progress log"),
+        BotCommand(command="settings", description="Model & enhancer settings"),
+    ]
+    # Wipe cached old bot commands across all scopes
+    for scope in (BotCommandScopeDefault(), BotCommandScopeAllPrivateChats()):
+        try:
+            await bot.delete_my_commands(scope=scope)
+            await bot.set_my_commands(cmds, scope=scope)
+        except Exception as e:
+            print(f"[bot] commands scope warning ({scope}): {e}", flush=True)
+    for uid in ALLOWED_USERS:
+        try:
+            scope = BotCommandScopeChat(chat_id=uid)
+            await bot.delete_my_commands(scope=scope)
+            await bot.set_my_commands(cmds, scope=scope)
+        except Exception as e:
+            print(f"[bot] chat commands warning ({uid}): {e}", flush=True)
+
+
+@router.message(Command("batch"))
+async def cmd_batch(message: Message, dialog_manager: DialogManager) -> None:
+    if not is_authorized(message.from_user.id):
+        return
+    await dialog_manager.start(MainSG.upload, mode=StartMode.RESET_STACK)
+
+
+@router.message(F.photo | F.video | F.document)
+async def fallback_instant_media(message: Message, dialog_manager: DialogManager) -> None:
+    """Even without pressing /start first, dropping a photo/video swaps it immediately."""
+    if not is_authorized(message.from_user.id):
+        return
+    sess = get_session(message.from_user.id)
+    if not sess.selected_face:
+        await message.answer("আগে /faces থেকে একটি Source ফেস সিলেক্ট করুন।")
+        return
+    item = await _extract_and_download_media(message, index=1)
+    if not item:
+        await message.answer("শুধু ছবি বা ভিডিও পাঠান।")
+        return
+    try:
+        await _submit_and_monitor(message.bot, message.chat.id, message.from_user.id, [item])
+    except Exception as e:
+        reset_gradio_client()
+        await message.answer(f"❌ Start failed: {e}")
+
+
 async def main() -> None:
     if not BOT_TOKEN:
         raise SystemExit("ERROR: Set TELEGRAM_BOT_TOKEN in .env or environment before running bot.py")
 
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    try:
-        await bot.set_my_commands([
-            BotCommand(command="start", description="Open FaceSwap Studio"),
-            BotCommand(command="faces", description="Select or save source face"),
-            BotCommand(command="upload", description="Upload target photos/videos"),
-            BotCommand(command="status", description="Live batch progress log"),
-            BotCommand(command="settings", description="Model & enhancer settings"),
-        ])
-    except Exception as e:
-        print(f"[bot] set_my_commands warning: {e}", flush=True)
+    await _reset_bot_commands(bot)
 
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
