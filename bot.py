@@ -27,7 +27,7 @@ from aiogram.enums import ContentType, ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import CallbackQuery, FSInputFile, Message
+from aiogram.types import BotCommand, CallbackQuery, FSInputFile, Message, ReplyKeyboardRemove
 from aiogram_dialog import Dialog, DialogManager, ShowMode, StartMode, Window, setup_dialogs
 from aiogram_dialog.widgets.input import MessageInput
 from aiogram_dialog.widgets.kbd import Back, Button, Group, Radio, Row, ScrollingGroup, Select, SwitchTo
@@ -474,6 +474,7 @@ main_dialog = Dialog(
             SwitchTo(Const("📊 Live Log"), id="go_log", state=MainSG.live_log),
         ),
         SwitchTo(Const("⚙️ Settings"), id="go_settings", state=MainSG.settings),
+        MessageInput(on_upload_media, content_types=[ContentType.PHOTO, ContentType.VIDEO, ContentType.DOCUMENT]),
         getter=home_getter,
         state=MainSG.home,
     ),
@@ -587,7 +588,34 @@ async def cmd_start(message: Message, dialog_manager: DialogManager) -> None:
     if not is_authorized(message.from_user.id):
         await message.answer("⛔ Unauthorized user.")
         return
+    # Remove any stale ReplyKeyboard cached from an older bot using this token
+    rm = await message.answer("🎭 FaceSwap Studio loading...", reply_markup=ReplyKeyboardRemove())
+    try:
+        await rm.delete()
+    except Exception:
+        pass
     await dialog_manager.start(MainSG.home, mode=StartMode.RESET_STACK)
+
+
+@router.message(Command("faces"))
+async def cmd_faces(message: Message, dialog_manager: DialogManager) -> None:
+    if not is_authorized(message.from_user.id):
+        return
+    await dialog_manager.start(MainSG.faces, mode=StartMode.RESET_STACK)
+
+
+@router.message(Command("upload"))
+async def cmd_upload(message: Message, dialog_manager: DialogManager) -> None:
+    if not is_authorized(message.from_user.id):
+        return
+    await dialog_manager.start(MainSG.upload, mode=StartMode.RESET_STACK)
+
+
+@router.message(Command("settings"))
+async def cmd_settings(message: Message, dialog_manager: DialogManager) -> None:
+    if not is_authorized(message.from_user.id):
+        return
+    await dialog_manager.start(MainSG.settings, mode=StartMode.RESET_STACK)
 
 
 @router.message(Command("status"))
@@ -602,6 +630,17 @@ async def main() -> None:
         raise SystemExit("ERROR: Set TELEGRAM_BOT_TOKEN in .env or environment before running bot.py")
 
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    try:
+        await bot.set_my_commands([
+            BotCommand(command="start", description="Open FaceSwap Studio"),
+            BotCommand(command="faces", description="Select or save source face"),
+            BotCommand(command="upload", description="Upload target photos/videos"),
+            BotCommand(command="status", description="Live batch progress log"),
+            BotCommand(command="settings", description="Model & enhancer settings"),
+        ])
+    except Exception as e:
+        print(f"[bot] set_my_commands warning: {e}", flush=True)
+
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
     dp.include_router(main_dialog)
