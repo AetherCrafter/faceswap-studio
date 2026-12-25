@@ -730,9 +730,12 @@ async def cmd_batch(message: Message, dialog_manager: DialogManager) -> None:
     await dialog_manager.start(MainSG.upload, mode=StartMode.RESET_STACK)
 
 
-@router.message(F.photo | F.video | F.document)
+fallback_router = Router()
+
+
+@fallback_router.message(F.photo | F.video | F.document)
 async def fallback_instant_media(message: Message, dialog_manager: DialogManager) -> None:
-    """Even without pressing /start first, dropping a photo/video swaps it immediately."""
+    """Only runs when no dialog window is capturing media (e.g. before /start)."""
     if not is_authorized(message.from_user.id):
         return
     sess = get_session(message.from_user.id)
@@ -758,8 +761,9 @@ async def main() -> None:
     await _reset_bot_commands(bot)
 
     dp = Dispatcher(storage=MemoryStorage())
-    dp.include_router(router)
-    dp.include_router(main_dialog)
+    dp.include_router(router)           # commands always work
+    dp.include_router(main_dialog)      # active dialog captures media FIRST (save face / batch upload / home)
+    dp.include_router(fallback_router)  # only runs when outside any dialog
     setup_dialogs(dp)
 
     print(f"[bot] aiogram_dialog polling started | backend={API_URL} | allowed={ALLOWED_USERS or 'ALL'}", flush=True)
