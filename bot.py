@@ -250,7 +250,14 @@ async def settings_getter(dialog_manager: DialogManager, **kwargs) -> Dict[str, 
 
 # ---------------- Background Monitor ---------------- #
 
-async def _monitor_batch(bot: Bot, chat_id: int, user_id: int, job_ids: List[str], is_batch: bool = True) -> None:
+async def _monitor_batch(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    job_ids: List[str],
+    is_batch: bool = True,
+    bg_manager: Optional[Any] = None,
+) -> None:
     sess = get_session(user_id)
     if is_batch:
         status_msg = await bot.send_message(
@@ -319,6 +326,11 @@ async def _monitor_batch(bot: Bot, chat_id: int, user_id: int, job_ids: List[str
             elif all(j.get("status") == "done" for j in jobs):
                 try:
                     await status_msg.delete()
+                except Exception:
+                    pass
+            if bg_manager is not None:
+                try:
+                    await bg_manager.start(MainSG.home, mode=StartMode.RESET_STACK, show_mode=ShowMode.SEND)
                 except Exception:
                     pass
             break
@@ -402,6 +414,7 @@ async def _submit_and_monitor(
     user_id: int,
     items: List[Dict[str, str]],
     is_batch: bool = True,
+    bg_manager: Optional[Any] = None,
 ) -> List[str]:
     sess = get_session(user_id)
     before_ids = {j.get("id") for j in read_queue_jobs()}
@@ -425,7 +438,7 @@ async def _submit_and_monitor(
     new_ids = [j["id"] for j in after_jobs if j.get("id") not in before_ids]
     sess.active_job_ids = new_ids
     if new_ids:
-        asyncio.create_task(_monitor_batch(bot, chat_id, user_id, new_ids, is_batch=is_batch))
+        asyncio.create_task(_monitor_batch(bot, chat_id, user_id, new_ids, is_batch=is_batch, bg_manager=bg_manager))
     return new_ids
 
 
@@ -445,7 +458,10 @@ async def on_instant_media(message: Message, widget: MessageInput, manager: Dial
 
     manager.show_mode = ShowMode.NO_UPDATE
     try:
-        await _submit_and_monitor(message.bot, message.chat.id, message.from_user.id, [item], is_batch=False)
+        await _submit_and_monitor(
+            message.bot, message.chat.id, message.from_user.id, [item],
+            is_batch=False, bg_manager=manager.bg(),
+        )
     except Exception as e:
         reset_gradio_client()
         await message.answer(f"❌ Start failed: {e}")
