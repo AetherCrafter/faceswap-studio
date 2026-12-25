@@ -250,21 +250,42 @@ async def settings_getter(dialog_manager: DialogManager, **kwargs) -> Dict[str, 
 
 # ---------------- Background Monitor ---------------- #
 
-async def _monitor_batch(bot: Bot, chat_id: int, user_id: int, job_ids: List[str]) -> None:
+async def _monitor_batch(bot: Bot, chat_id: int, user_id: int, job_ids: List[str], is_batch: bool = True) -> None:
     sess = get_session(user_id)
-    status_msg = await bot.send_message(
-        chat_id,
-        f"⏳ <b>Batch শুরু হয়েছে</b>\n\n<pre>{format_job_log(job_ids)}</pre>",
-    )
+    if is_batch:
+        status_msg = await bot.send_message(
+            chat_id,
+            f"⏳ <b>Batch শুরু হয়েছে</b>\n\n<pre>{format_job_log(job_ids)}</pre>",
+        )
+    else:
+        status_msg = await bot.send_message(chat_id, "⏳ Face swap চলছে... 0% (0.0s)")
     id_set = set(job_ids)
     last_text = ""
 
     while True:
-        await asyncio.sleep(2.0)
+        await asyncio.sleep(1.5)
         jobs = [j for j in read_queue_jobs() if j.get("id") in id_set]
         if not jobs:
             continue
-        text = f"📊 <b>Batch Live Progress</b>\n\n<pre>{format_job_log(job_ids)}</pre>"
+
+        if is_batch:
+            text = f"📊 <b>Batch Live Progress</b>\n\n<pre>{format_job_log(job_ids)}</pre>"
+        else:
+            j0 = jobs[0]
+            kind_lbl = "Video" if j0.get("kind") == "video" else "Image"
+            st = j0.get("status", "pending")
+            pct = int(j0.get("pct", 0))
+            started = j0.get("started_at")
+            sec = f"{max(0.0, time.time() - started):.1f}s" if (st == "running" and started) else (j0.get("elapsed") or "0.0s")
+            if st == "running":
+                text = f"⏳ {kind_lbl} swapping... {pct}% ({sec})"
+            elif st == "pending":
+                text = f"⏳ {kind_lbl} starting... 0% (0.0s)"
+            elif st == "done":
+                text = f"✅ {kind_lbl} done ({sec})"
+            else:
+                text = f"❌ Failed: {j0.get('progress', 'Error')}"
+
         if text != last_text:
             try:
                 await status_msg.edit_text(text)
@@ -278,7 +299,7 @@ async def _monitor_batch(bot: Bot, chat_id: int, user_id: int, job_ids: List[str
                 sess.sent_job_ids.add(jid)
                 out_path = j.get("output_path", "")
                 if out_path and os.path.exists(out_path):
-                    cap = f"✅ {j.get('filename')} ({j.get('elapsed', '')})"
+                    cap = f"✅ {j.get('elapsed', '')}" if not is_batch else f"✅ {j.get('filename')} ({j.get('elapsed', '')})"
                     try:
                         if j.get("kind") == "video":
                             await bot.send_video(chat_id, FSInputFile(out_path), caption=cap)
@@ -288,12 +309,18 @@ async def _monitor_batch(bot: Bot, chat_id: int, user_id: int, job_ids: List[str
                         await bot.send_message(chat_id, f"Saved on server: <code>{out_path}</code>")
 
         if all(j.get("status") in ("done", "failed", "cancelled") for j in jobs):
-            try:
-                await status_msg.edit_text(
-                    f"✅ <b>Batch সম্পন্ন!</b>\n\n<pre>{format_job_log(job_ids)}</pre>"
-                )
-            except Exception:
-                pass
+            if is_batch:
+                try:
+                    await status_msg.edit_text(
+                        f"✅ <b>Batch সম্পন্ন!</b>\n\n<pre>{format_job_log(job_ids)}</pre>"
+                    )
+                except Exception:
+                    pass
+            elif all(j.get("status") == "done" for j in jobs):
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
             break
 
 
@@ -369,7 +396,13 @@ async def _extract_and_download_media(message: Message, index: int = 1) -> Optio
     return {"path": local_path, "kind": kind, "name": os.path.basename(local_path)}
 
 
-async def _submit_and_monitor(bot: Bot, chat_id: int, user_id: int, items: List[Dict[str, str]]) -> List[str]:
+async def _submit_and_monitor(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    items: List[Dict[str, str]],
+    is_batch: bool = True,
+) -> List[str]:
     sess = get_session(user_id)
     before_ids = {j.get("id") for j in read_queue_jobs()}
     handles = [handle_file(item["path"]) for item in items]
@@ -392,7 +425,7 @@ async def _submit_and_monitor(bot: Bot, chat_id: int, user_id: int, items: List[
     new_ids = [j["id"] for j in after_jobs if j.get("id") not in before_ids]
     sess.active_job_ids = new_ids
     if new_ids:
-        asyncio.create_task(_monitor_batch(bot, chat_id, user_id, new_ids))
+        asyncio.create_task(_monitor_batch(bot, chat_id, user_id, new_ids, is_batch=is_batch))
     return new_ids
 
 
@@ -410,7 +443,7 @@ async def on_instant_media(message: Message, widget: MessageInput, manager: Dial
         return
 
     try:
-        await _submit_and_monitor(message.bot, message.chat.id, message.from_user.id, [item])
+        await _submit_and_monitor(message.bot, message.chat.id, message.from_user.id, [item], is_batch=False)
     except Exception as e:
         reset_gradio_client()
         await message.answer(f"❌ Start failed: {e}")
@@ -711,7 +744,7 @@ async def fallback_instant_media(message: Message, dialog_manager: DialogManager
         await message.answer("শুধু ছবি বা ভিডিও পাঠান।")
         return
     try:
-        await _submit_and_monitor(message.bot, message.chat.id, message.from_user.id, [item])
+        await _submit_and_monitor(message.bot, message.chat.id, message.from_user.id, [item], is_batch=False)
     except Exception as e:
         reset_gradio_client()
         await message.answer(f"❌ Start failed: {e}")
