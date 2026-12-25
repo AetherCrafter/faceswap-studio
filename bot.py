@@ -43,6 +43,8 @@ from aiogram_dialog.widgets.kbd import Back, Button, Group, Radio, Row, Scrollin
 from aiogram_dialog.widgets.text import Const, Format, Multi
 from gradio_client import Client, handle_file
 
+import db
+
 APP_DATA_DIR = os.environ.get("FACESWAP_DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
 SAVED_FACES_DIR = os.path.join(APP_DATA_DIR, "saved_faces")
 QUEUE_FILE = os.path.join(APP_DATA_DIR, "queue.json")
@@ -119,11 +121,42 @@ def list_saved_faces() -> List[str]:
     ]
 
 
+def persist_session(user_id: int, sess: UserSession) -> None:
+    try:
+        db.save_user_prefs(
+            user_id=user_id,
+            selected_face=sess.selected_face,
+            model_name=sess.model_name,
+            enhancer_name=sess.enhancer_name,
+            swap_all=sess.swap_all,
+            use_occlusion=sess.use_occlusion,
+        )
+    except Exception as e:
+        print(f"[db] save_user_prefs error: {e}", flush=True)
+
+
 def get_session(user_id: int) -> UserSession:
     sess = _sessions.get(user_id)
     if sess is None:
         faces = list_saved_faces()
-        sess = UserSession(selected_face=faces[0] if faces else None)
+        prefs = None
+        try:
+            prefs = db.load_user_prefs(user_id)
+        except Exception as e:
+            print(f"[db] load_user_prefs error: {e}", flush=True)
+        if prefs:
+            saved_face = prefs["selected_face"]
+            if saved_face not in faces:
+                saved_face = faces[0] if faces else None
+            sess = UserSession(
+                selected_face=saved_face,
+                model_name=prefs["model_name"] if prefs["model_name"] in SWAPPER_CHOICES else SWAPPER_CHOICES[0],
+                enhancer_name=prefs["enhancer_name"] if prefs["enhancer_name"] in ENHANCER_CHOICES else ENHANCER_CHOICES[0],
+                swap_all=bool(prefs["swap_all"]),
+                use_occlusion=bool(prefs["use_occlusion"]),
+            )
+        else:
+            sess = UserSession(selected_face=faces[0] if faces else None)
         _sessions[user_id] = sess
     return sess
 
@@ -341,6 +374,7 @@ async def _monitor_batch(
 async def on_face_selected(callback: CallbackQuery, widget: Select, manager: DialogManager, item_id: str) -> None:
     sess = get_session(callback.from_user.id)
     sess.selected_face = item_id
+    persist_session(callback.from_user.id, sess)
     await callback.answer(f"Selected: {item_id}")
     await manager.switch_to(MainSG.home)
 
@@ -371,6 +405,7 @@ async def on_save_face_photo(message: Message, widget: MessageInput, manager: Di
         msg = res[-1] if isinstance(res, (list, tuple)) else "Saved!"
         sess.selected_face = name
         sess.pending_face_name = None
+        persist_session(message.from_user.id, sess)
         await message.answer(f"✅ {msg}")
     except Exception as e:
         reset_gradio_client()
@@ -420,9 +455,17 @@ async def _submit_and_monitor(
     before_ids = {j.get("id") for j in read_queue_jobs()}
     handles = [handle_file(item["path"]) for item in items]
 
+    # Pass the bot's selected source face image explicitly so the backend never
+    # falls back to the Web UI's default face.
+    src_handle = None
+    if sess.selected_face:
+        src_png = os.path.join(SAVED_FACES_DIR, f"{sess.selected_face}.png")
+        if os.path.exists(src_png):
+            src_handle = handle_file(src_png)
+
     await asyncio.to_thread(
         lambda: get_gradio_client().predict(
-            upload_source_rgb=None,
+            upload_source_rgb=src_handle,
             target_files=handles,
             model_name=sess.model_name,
             enhancer_name=sess.enhancer_name,
@@ -526,24 +569,30 @@ async def on_refresh_log(callback: CallbackQuery, button: Button, manager: Dialo
 
 
 async def on_model_changed(callback: CallbackQuery, widget: Radio, manager: DialogManager, item_id: str) -> None:
-    get_session(callback.from_user.id).model_name = item_id
+    sess = get_session(callback.from_user.id)
+    sess.model_name = item_id
+    persist_session(callback.from_user.id, sess)
     await callback.answer(f"Model: {item_id}")
 
 
 async def on_enhancer_changed(callback: CallbackQuery, widget: Radio, manager: DialogManager, item_id: str) -> None:
-    get_session(callback.from_user.id).enhancer_name = item_id
+    sess = get_session(callback.from_user.id)
+    sess.enhancer_name = item_id
+    persist_session(callback.from_user.id, sess)
     await callback.answer(f"Enhancer: {item_id}")
 
 
 async def on_toggle_swap_all(callback: CallbackQuery, button: Button, manager: DialogManager) -> None:
     sess = get_session(callback.from_user.id)
     sess.swap_all = not sess.swap_all
+    persist_session(callback.from_user.id, sess)
     await callback.answer(f"Swap All: {'ON' if sess.swap_all else 'OFF'}")
 
 
 async def on_toggle_occlusion(callback: CallbackQuery, button: Button, manager: DialogManager) -> None:
     sess = get_session(callback.from_user.id)
     sess.use_occlusion = not sess.use_occlusion
+    persist_session(callback.from_user.id, sess)
     await callback.answer(f"Occlusion: {'ON' if sess.use_occlusion else 'OFF'}")
 
 
@@ -775,6 +824,7 @@ async def main() -> None:
     if not BOT_TOKEN:
         raise SystemExit("ERROR: Set TELEGRAM_BOT_TOKEN in .env or environment before running bot.py")
 
+    db.init_db()
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     await _reset_bot_commands(bot)
 

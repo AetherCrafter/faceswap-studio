@@ -3,7 +3,13 @@
 .ui_creds
 *.env
 
-# Runtime data & user media (NEVER commit personal images/videos)
+# Runtime data & user media (NEVER commit personal images/videos or DBs)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
 saved_faces/
 queue_uploads/
 queue.json
