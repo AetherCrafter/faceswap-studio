@@ -1,0 +1,22 @@
+# Secrets & local credentials
+.env
+.ui_creds
+*.env
+
+# Runtime data & user media (NEVER commit personal images/videos)
+saved_faces/
+queue_uploads/
+queue.json
+queue.json.tmp
+output/
+*.npy
+*.onnx
+*.hash
+
+# Logs & Python artifacts
+*.log
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
