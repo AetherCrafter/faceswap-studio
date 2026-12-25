@@ -440,8 +440,10 @@ async def on_instant_media(message: Message, widget: MessageInput, manager: Dial
     item = await _extract_and_download_media(message, index=1)
     if not item:
         await message.answer("শুধু ছবি বা ভিডিও পাঠান।")
+        manager.show_mode = ShowMode.NO_UPDATE
         return
 
+    manager.show_mode = ShowMode.NO_UPDATE
     try:
         await _submit_and_monitor(message.bot, message.chat.id, message.from_user.id, [item], is_batch=False)
     except Exception as e:
