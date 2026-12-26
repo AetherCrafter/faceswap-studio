@@ -34,10 +34,11 @@ A clean, mobile-responsive **Gradio Web UI** and companion **Telegram Bot** for 
 .
 ├── app.py              # Gradio Web UI & background batch queue worker
 ├── bot.py              # Telegram Bot client (connects to app.py)
+├── db.py               # Secured local SQLite persistence (data/faceswap.db, gitignored)
 ├── requirements.txt    # Python dependencies
 ├── .env.example        # Sample environment configuration
-├── .gitignore          # Excludes secrets, models, logs, and user media
-└── LICENSE             # MIT License
+├── .gitignore          # Excludes secrets, DBs, models, logs, and user media
+└── LICENSE             # GNU AGPL-3.0 License
 ```
 
 ## Quick Start
@@ -98,4 +99,4 @@ Only use this software with media and likenesses for which you have explicit per
 
 ## License
 
-[MIT](LICENSE)
+[GNU AGPL-3.0](LICENSE) — Anyone who modifies this software or runs a modified version as a network service (such as a web app or Telegram bot) must make the complete corresponding source code available under the same license.
