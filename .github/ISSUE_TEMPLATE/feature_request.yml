@@ -1,0 +1,29 @@
+name: Feature Request
+description: Suggest an improvement or new feature
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Idea summary
+      description: Describe the feature or improvement you would like to see.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Web UI (app.py)
+        - Telegram Bot (bot.py)
+        - ONNX / Performance
+        - Docker / Deployment
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Why would this help?
+      description: Explain the use case or benefit.

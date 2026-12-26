@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Syntax check Python files
+        run: python -m py_compile app.py bot.py db.py
+
+      - name: Ensure no secrets or local DB files are tracked
+        run: |
+          if git ls-files | grep -E '(^\.env$|^\.ui_creds$|^data/|\.db$|\.sqlite|^saved_faces/|^queue_uploads/|\.onnx$)'; then
+            echo "ERROR: Sensitive or runtime file is tracked in git!"
+            exit 1
+          fi
+          echo "OK: Repository file list is clean."
